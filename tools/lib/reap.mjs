@@ -28,6 +28,7 @@
  * adds an age guard for the window between mkdtemp and chrome appearing in
  * /proc, so a concurrent launch cannot have its profile removed from under it.
  */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,8 +53,8 @@ const OWNER_MARKER = '.airhorn-owner';
 // Field 22 of /proc/<pid>/stat is the start time in clock ticks since boot -
 // the value that distinguishes a live pid from a REUSED one. The parse keys
 // off the last ')' because the comm field can itself contain spaces and
-// parens. Returns null when the pid cannot be read (dead, or a /proc-less
-// host); what uncertainty means is the caller's decision.
+// parens. On a /proc-less host (e.g. macOS), fall back to `ps -o lstart=`
+// parsed as a Unix ms timestamp. Returns null when the pid cannot be read.
 export function processStartTime(pid) {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -63,7 +64,66 @@ export function processStartTime(pid) {
     // fields[0] is state (field 3), so start time (field 22) is index 19.
     const started = Number(fields[19]);
     return Number.isFinite(started) ? started : null;
-  } catch { return null; }
+  } catch (err) {
+    if (err?.code === 'ENOENT' && !fs.existsSync('/proc')) {
+      try {
+        const raw = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (!raw) return null;
+        const parsed = Date.parse(raw);
+        return Number.isFinite(parsed) ? parsed : null;
+      } catch { return null; }
+    }
+    return null;
+  }
+}
+
+// Scan running processes as { pid, cmdline } entries. Uses /proc on Linux
+// (zero external forks) and falls back to `ps -ww -eo pid=,args=` on /proc-less
+// platforms like macOS. Throws on non-ENOENT /proc errors so callers fail loud.
+function listProcesses() {
+  const procs = [];
+  try {
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      let cmdline;
+      try { cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8'); } catch { continue; }
+      procs.push({ pid, cmdline });
+    }
+    return procs;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  try {
+    const table = execFileSync('ps', ['-ww', '-eo', 'pid=,args='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    for (const line of table.split('\n')) {
+      const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      if (pid === process.pid) continue;
+      procs.push({ pid, cmdline: m[2] });
+    }
+    return procs;
+  } catch {
+    return null;
+  }
+}
+
+function pidExists(pid) {
+  if (fs.existsSync('/proc')) return fs.existsSync(`/proc/${pid}`);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
 }
 
 // Write the owner marker for a dir this process just created. Throws on
@@ -92,7 +152,7 @@ function ownerMarkerVerdict(dir) {
   // The caller just scanned /proc, so a missing /proc/<pid> here means the
   // owner is simply gone. A pid that EXISTS but cannot be read is ambiguous
   // and reads live.
-  if (!fs.existsSync(`/proc/${pid}`)) return { kind: 'stale', pid };
+  if (!pidExists(pid)) return { kind: 'stale', pid };
   const started = processStartTime(pid);
   if (started === null) {
     return { kind: 'unreadable', why: `pid ${pid} exists but its start time is unreadable` };
@@ -133,20 +193,17 @@ export function sweepProfile(profileDir) {
     // already gone" and "chrome renamed the flag and we are about to leave a
     // tree behind", so they are collected only to explain the second case.
     const related = [];
+    let procs;
     try {
-      for (const entry of fs.readdirSync('/proc')) {
-        if (!/^\d+$/.test(entry)) continue;
-        const pid = Number(entry);
-        if (pid === process.pid) continue;
-        let cmdline;
-        try { cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8'); } catch { continue; }
-        if (cmdline.includes(marker)) victims.push(pid);
-        else if (cmdline.includes(profileDir)) related.push(pid);
-      }
+      procs = listProcesses();
     } catch (err) {
-      if (err?.code === 'ENOENT') return; // no /proc (non-Linux): documented no-op
       console.error(`reap: /proc scan failed (${err?.message ?? err}); the tree kill did not run`);
       return;
+    }
+    if (procs === null) return;
+    for (const { pid, cmdline } of procs) {
+      if (cmdline.includes(marker)) victims.push(pid);
+      else if (cmdline.includes(profileDir)) related.push(pid);
     }
     if (victims.length === 0) {
       // A real swallow, not a clean kill: somebody is still holding this
@@ -196,19 +253,15 @@ export function sweepProfile(profileDir) {
 export function sweepStaleProfiles(prefix, {
   graceMs = 5000, tmpdir = os.tmpdir(), now = Date.now(), pattern = null, exclude = [],
 } = {}) {
-  const cmdlines = [];
+  let procs;
   try {
-    for (const entry of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number(entry);
-      if (pid === process.pid) continue;
-      try { cmdlines.push(fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8')); } catch { /* exited mid-scan */ }
-    }
+    procs = listProcesses();
   } catch (err) {
-    if (err?.code === 'ENOENT') return { swept: [], kept: [] }; // no /proc (non-Linux): documented no-op
     console.error(`reap: /proc scan failed (${err?.message ?? err}); no stale profile dirs were swept`);
     return { swept: [], kept: [] };
   }
+  if (procs === null) return { swept: [], kept: [] };
+  const cmdlines = procs.map((p) => p.cmdline);
 
   let names;
   try { names = fs.readdirSync(tmpdir); } catch { return { swept: [], kept: [] }; }

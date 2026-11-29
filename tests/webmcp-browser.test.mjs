@@ -605,7 +605,7 @@ async function run() {
     for (const entry of hostile) {
       if (!entry.resolved) {
         // Refused before the tool ran: nothing may have sounded or stuck.
-        if (!/invalid input|not an object|is required/i.test(entry.rejected)) {
+        if (!/invalid input|not an object|not of type 'object'|is required/i.test(entry.rejected)) {
           throw new Error(`${entry.label} rejected unexpectedly: ${entry.rejected}`);
         }
         if (entry.startsDelta !== 0) {
