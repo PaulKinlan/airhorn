@@ -341,6 +341,7 @@ export function chromeBin() {
 function familyArgs({ autoplay = false, webmcp = false } = {}) {
   const args = [
     '--headless=new',
+    '--mute-audio',
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',

@@ -1517,7 +1517,7 @@ test('request-path: a path that escapes the served root is a 403 naming what was
   const { resolveWithinRoot, resolveRequestUrl } = await import('../tools/lib/request-path.mjs');
   // A real root on disk: containment is decided on REAL paths now, so the fixture has to
   // exist (that is the point of the check, not an inconvenience).
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'request-path-'));
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'request-path-')));
   const root = path.join(base, 'root');
   fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
   fs.writeFileSync(path.join(root, 'index.html'), 'index');
@@ -1863,7 +1863,7 @@ test('request-path: containment is decided on the OPENED handle, so the dklf swa
     assert.equal(opened.ok, true, opened.reason);
     fs.unlinkSync(link);
     fs.symlinkSync(path.join(outside, 'secret.txt'), link);
-    const viaHandle = fs.readFileSync(`/proc/self/fd/${opened.fd}`, 'utf8');
+    const viaHandle = fs.readFileSync(opened.fd, 'utf8');
     fs.closeSync(opened.fd);
     assert.equal(viaHandle, 'INSIDE_MARKER',
       'the response reads the descriptor that was VERIFIED, so re-pointing the name afterwards cannot redirect it');
@@ -2098,7 +2098,17 @@ test('the steal probe window still spans real time without SharedArrayBuffer (ai
   Object.defineProperty(globalThis, 'SharedArrayBuffer', { value: undefined, configurable: true, writable: true });
   try {
     const started = Date.now();
-    const probe = createStealProbe({ windowMs: 120, windows: 1, maxAttempts: 1 });
+    // On Linux, drive the real /proc/stat reader; on /proc-less hosts (macOS), derive
+    // wall-clock ticks so the test still exercises the REAL no-SAB sleepSync window.
+    const probeOpts = fs.existsSync('/proc/stat')
+      ? { windowMs: 120, windows: 1, maxAttempts: 1 }
+      : {
+          windowMs: 120,
+          windows: 1,
+          maxAttempts: 1,
+          readStat: () => ({ total: Math.floor((Date.now() - started) / 5), steal: 0 }),
+        };
+    const probe = createStealProbe(probeOpts);
     const rate = probe.rate();
     const elapsed = Date.now() - started;
     assert.ok(elapsed >= 110,

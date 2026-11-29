@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -256,7 +257,19 @@ const stripDeleted = (handlePath) =>
 function pathOfHandle(fd) {
   try {
     return fs.realpathSync(`/proc/self/fd/${fd}`);
-  } catch {
+  } catch (err) {
+    if (err?.code === 'ENOENT' && process.platform === 'darwin') {
+      try {
+        const out = execFileSync('/usr/sbin/lsof', ['-Fn', '-p', String(process.pid), '-a', '-d', String(fd)], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const line = out.split('\n').find((entry) => entry.startsWith('n'));
+        if (line && line.length > 1) return line.slice(1);
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 }
