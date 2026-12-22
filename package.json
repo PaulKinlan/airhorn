@@ -12,7 +12,7 @@
     "test:acceptance": "vite build && node tests/acceptance.mjs"
   },
   "devDependencies": {
-    "vite": "^6.4.2"
+    "vite": "^6.4.6"
   },
   "repository": {
     "type": "git",
